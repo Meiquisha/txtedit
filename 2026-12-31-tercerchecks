@@ -1,0 +1,133 @@
+"""
+Script 3: reporte resumido de una pagina para heads.
+
+Debe estar en la misma carpeta que 2_generar_reporte.py
+Uso:  python 3_reporte_heads.py
+"""
+import csv
+import importlib
+import sys
+from collections import Counter
+from datetime import datetime
+
+from openpyxl import Workbook
+from openpyxl.chart import BarChart, Reference
+from openpyxl.chart.label import DataLabelList
+
+r = importlib.import_module("2_generar_reporte")   # reutiliza lectura y formato
+
+
+def base_oculta(wb, finales):
+    """Solo lo necesario para las formulas: sin IDs, clientes, cuentas ni detalles."""
+    ws = wb.create_sheet("Base")
+    ws.append(["Tipo", "Hora", "Robot", "Minutos"])
+    for d in finales:
+        ws.append([d["tipo"], d["hora"], d["robot"], d["minutos"]])
+        ws.cell(ws.max_row, 1).data_type = "s"
+    ws.sheet_state = "hidden"
+    n = len(finales) + 1
+    return {k: f"Base!${c}$2:${c}${n}" for k, c in zip(("tipo", "hora", "robot", "min"), "ABCD")}
+
+
+def seccion(ws, fila, texto):
+    ws.cell(fila, 1, texto).font = r.fuente(size=13, bold=True, color=r.AZUL)
+
+
+def grafica(ws, nombre, col, fila_enc, ultima, ancla, horizontal=False, alto=6):
+    g = BarChart()
+    g.type = "bar" if horizontal else "col"
+    g.add_data(Reference(ws, min_col=col, min_row=fila_enc, max_row=ultima), titles_from_data=True)
+    g.set_categories(Reference(ws, min_col=1, min_row=fila_enc + 1, max_row=ultima))
+    r.colorear(g.series[0], r.AZUL)
+    g.legend = None
+    g.dataLabels = DataLabelList()
+    g.dataLabels.showVal = True
+    for atributo in ("showSerName", "showCatName", "showLegendKey", "showPercent"):
+        setattr(g.dataLabels, atributo, False)
+    r.ajustar_grafica(g, nombre, 14, alto)
+    g.y_axis.majorGridlines = None
+    g.y_axis.scaling.min = 0          # el eje siempre inicia en cero
+    if horizontal:
+        g.x_axis.scaling.orientation = "maxMin"
+    ws.add_chart(g, ancla)
+
+
+def tabla_conteo(ws, fila, titulo, etiqueta, valores, rango, formato_etiqueta=None):
+    seccion(ws, fila, titulo)
+    enc = fila + 1
+    r.encabezado(ws, enc, [etiqueta, "Solicitudes", "% del total"])
+    for f, v in enumerate(valores, start=enc + 1):
+        r.celda(ws, f, 1, v, formato_etiqueta)
+        r.celda(ws, f, 2, f"=COUNTIFS({rango},A{f})", "#,##0")
+        r.celda(ws, f, 3, f"=IFERROR(B{f}/$A$5,0)", "0.0%")
+    return enc, enc + len(valores)
+
+
+def main():
+    if not r.ENTRADA.exists():
+        sys.exit(f"No existe {r.ENTRADA}. Ejecuta primero 1_copiar_logs.py")
+    with open(r.ENTRADA, newline="", encoding="utf-8-sig") as f:
+        filas = list(csv.DictReader(f))
+    if not filas:
+        sys.exit("El CSV general no tiene registros.")
+
+    finales = [d for d in r.preparar(filas) if d["unica"]]
+    meses = sorted({d["mes"] for d in finales})
+    periodo = meses[0] if len(meses) == 1 else f"{meses[0]} a {meses[-1]}"
+    ambiente = filas[0].get("AMBIENTE") or "PROD"
+    tipos = [t for t, _ in Counter(d["tipo"] for d in finales).most_common()]
+    horas = sorted({d["hora"] for d in finales if d["hora"] is not None})
+    robots = [x for x, _ in Counter(d["robot"] for d in finales).most_common()]
+
+    wb = Workbook()
+    ws = wb.active
+    ws.title = "Resumen Heads"
+    B = base_oculta(wb, finales)
+    r.titulo(ws, "RPA de Chequeras | Resumen",
+             f"Ambiente: {ambiente}   |   Periodo: {periodo}   |   Generado: {datetime.now():%d/%m/%Y}", 14)
+    r.anchos(ws, {"A": 26, "B": 14, "C": 14, "D": 14, "E": 14})
+
+    r.tarjeta(ws, 4, 1, "NUMERO DE SOLICITUDES", f"=COUNTA({B['tipo']})", "#,##0")
+    ws.merge_cells("A4:B4")
+    r.tarjeta(ws, 4, 3, "TIEMPO PROMEDIO (MIN)", f"=IFERROR(AVERAGE({B['min']}),0)", "0.0")
+
+    # --- por tipo, con tiempos ---
+    seccion(ws, 7, "Solicitudes y tiempos por tipo (minutos)")
+    r.encabezado(ws, 8, ["Tipo de solicitud", "Solicitudes", "% del total", "Promedio", "Maximo"])
+    for f, t in enumerate(tipos, start=9):
+        r.celda(ws, f, 1, t)
+        r.celda(ws, f, 2, f"=COUNTIFS({B['tipo']},A{f})", "#,##0")
+        r.celda(ws, f, 3, f"=IFERROR(B{f}/$A$5,0)", "0.0%")
+        r.celda(ws, f, 4, f'=IFERROR(AVERAGEIFS({B["min"]},{B["tipo"]},A{f}),"-")', "0.0")
+        r.celda(ws, f, 5, f"=_xlfn.MAXIFS({B['min']},{B['tipo']},A{f})", "0.0")
+    fin_tipo = 8 + len(tipos)
+    alto_tipo = max(6, len(tipos) * 0.7)
+    grafica(ws, "Solicitudes por tipo", 2, 8, fin_tipo, "G4", True, alto_tipo)
+    grafica(ws, "Tiempo promedio por tipo (min)", 4, 8, fin_tipo, "P4", True, alto_tipo)
+
+    # --- por hora ---
+    fila = max(fin_tipo + 3, int(4 + alto_tipo * 2) + 2)
+    enc, fin = tabla_conteo(ws, fila, "Solicitudes por hora de llegada", "Hora", horas, B["hora"], '00":00"')
+    if horas:
+        grafica(ws, "Solicitudes por hora", 2, enc, fin, f"G{fila}")
+
+    # --- por robot ---
+    fila = max(fin + 3, fila + 14)
+    enc, fin = tabla_conteo(ws, fila, "Solicitudes por robot", "Robot", robots, B["robot"])
+    grafica(ws, "Solicitudes por robot", 2, enc, fin, f"G{fila}", True, max(6, len(robots) * 0.7))
+
+    ws.page_setup.orientation = "landscape"
+    ws.page_setup.fitToWidth = ws.page_setup.fitToHeight = 1
+    ws.sheet_properties.pageSetUpPr.fitToPage = True
+
+    r.SALIDA.mkdir(exist_ok=True)
+    nombre = r.SALIDA / f"Resumen_Heads_{ambiente}_{periodo.replace(' ', '_')}.xlsx"
+    try:
+        wb.save(nombre)
+    except PermissionError:
+        sys.exit(f"Cierra el archivo en Excel y vuelve a ejecutar: {nombre}")
+    print(f"Reporte generado: {nombre}")
+
+
+if __name__ == "__main__":
+    main()
