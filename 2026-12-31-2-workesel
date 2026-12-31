@@ -1,0 +1,456 @@
+"""
+Script 2: genera el reporte ejecutivo en Excel a partir de ReportesCopiados/reporte_general.csv
+
+Requiere: pip install openpyxl
+Uso:      python 2_generar_reporte.py
+"""
+import csv
+import re
+import sys
+import unicodedata
+from collections import Counter
+from datetime import datetime
+from pathlib import Path
+
+from openpyxl import Workbook
+from openpyxl.chart import BarChart, DoughnutChart, LineChart, Reference
+from openpyxl.chart.label import DataLabelList
+from openpyxl.chart.series import DataPoint
+from openpyxl.formatting.rule import CellIsRule, DataBarRule
+from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
+
+# ===================== CONFIGURACION =====================
+META_EXITO = 0.95                # meta de tasa de exito
+MINUTOS_MANUALES_DEFAULT = 5     # SUPUESTO: ajustar con tiempos reales
+MINUTOS_MANUALES = {             # minutos que tarda una persona, por tipo
+    # "Activate": 4,
+    # "Release": 6,
+}
+# Se evalua en orden. Agrega palabras segun los mensajes reales de DETALLES.
+CATEGORIAS = [
+    ("Datos incorrectos", ["invalid", "incorrect", "no existe", "no encontrad", "no coincide", "faltante"]),
+    ("Error del aplicativo", ["sfe", "aplicativo", "timeout", "time out", "sesion", "conexion", "no responde", "caido"]),
+    ("Error del robot", ["excepcion", "exception", "robot", "elemento", "selector"]),
+    ("Regla de negocio", ["estatus", "status", "fondos", "rango", "ya fue", "ya esta", "bloquead", "cancelad", "no se puede", "no se pudo liberar"]),
+]
+# =========================================================
+
+BASE = Path(__file__).resolve().parent
+ENTRADA = BASE / "ReportesCopiados" / "reporte_general.csv"
+SALIDA = BASE / "ReportesGenerados"
+
+AZUL, AZUL_CLARO, VERDE, ROJO, AMBAR, GRIS = "1F3864", "D9E2F3", "2E7D32", "C62828", "F9A825", "F2F2F2"
+BORDE = Border(*(Side(style="thin", color="BFBFBF"),) * 4)
+
+
+def relleno(color):
+    return PatternFill("solid", fgColor=color)
+
+
+def fuente(**kw):
+    return Font(name="Arial", **kw)
+
+
+def texto_seguro(valor):
+    """Evita que un texto se interprete como formula y oculta numeros largos (cuentas/clientes)."""
+    valor = re.sub(r"\d{6,}", "******", str(valor or ""))
+    valor = re.sub(r"[\x00-\x08\x0b-\x1f]", " ", valor)
+    return "'" + valor if valor.startswith(("=", "+", "-", "@")) else valor
+
+
+def fecha(texto):
+    texto = (texto or "").strip().strip("'\u2019")
+    for formato in ("%Y/%m/%d %H:%M:%S", "%Y/%m/%d %H:%M", "%d/%m/%Y %H:%M:%S",
+                    "%Y-%m-%d %H:%M:%S", "%Y/%m/%d", "%d/%m/%Y", "%Y-%m-%d"):
+        try:
+            return datetime.strptime(texto, formato)
+        except ValueError:
+            pass
+    return None
+
+
+def sin_acentos(texto):
+    return "".join(c for c in unicodedata.normalize("NFD", texto.lower()) if not unicodedata.combining(c))
+
+
+def categorizar(detalle):
+    d = sin_acentos(detalle)
+    for nombre, palabras in CATEGORIAS:
+        if any(p in d for p in palabras):
+            return nombre
+    return "Sin clasificar"
+
+
+def numero(texto):
+    try:
+        return float((texto or "").replace("$", "").replace(",", "").strip())
+    except ValueError:
+        return None
+
+
+def preparar(filas):
+    datos = []
+    for r in filas:
+        inicio, fin = fecha(r.get("START_TIME")), fecha(r.get("FECHA_Y_HORA"))
+        dia = fecha(r.get("FECHA")) or inicio or fin
+        minutos = (fin - inicio).total_seconds() / 60 if inicio and fin else None
+        if minutos is not None and minutos < 0:
+            minutos = None
+        estatus = r.get("ESTATUS", "").upper()
+        ok = estatus == "EXITOSO"
+        ci, cf = numero(r.get("CHEQUE_INICIAL")), numero(r.get("CHEQUE_FINAL"))
+        cheques = int(cf - ci + 1) if ok and ci is not None and cf is not None and 0 <= cf - ci < 100000 else None
+        datos.append({
+            "fecha": dia.strftime("%Y-%m-%d") if dia else "Sin fecha",
+            "mes": r.get("PERIODO") or (dia.strftime("%Y-%m") if dia else "Sin fecha"),
+            "hora": inicio.hour if inicio else None,
+            "conv": r.get("CONVERSATION_ID", ""),
+            "robot": r.get("ROBOT_ID", "").lstrip("=") or "Sin robot",
+            "tipo": r.get("TIPO_DE_SOLICITUD") or "Sin tipo",
+            "estatus": estatus or "SIN ESTATUS",
+            "minutos": minutos,
+            "cheques": cheques,
+            "monto": numero(r.get("MONTO_BENEFICIARIO")) if ok else None,
+            "categoria": "" if ok else categorizar(r.get("DETALLES", "")),
+            "detalle": texto_seguro(r.get("DETALLES")),
+            "orden": fin or inicio or datetime.min,
+            "llave": (r.get("CONVERSATION_ID"), r.get("TIPO_DE_SOLICITUD"), r.get("CHEQUE_INICIAL"),
+                      r.get("CHEQUE_FINAL"), r.get("CIS"), r.get("DDA")),
+        })
+    # Reintentos: solo cuenta el ultimo intento de cada solicitud
+    ultimo = {}
+    for i, d in enumerate(datos):
+        clave = d["llave"] if d["conv"] else i
+        if clave not in ultimo or d["orden"] >= datos[ultimo[clave]]["orden"]:
+            ultimo[clave] = i
+    finales = set(ultimo.values())
+    for i, d in enumerate(datos):
+        d["unica"] = 1 if i in finales else 0
+    return datos
+
+
+# ---------- utilidades de Excel ----------
+def titulo(ws, texto, subtitulo, columnas=12):
+    ws.sheet_view.showGridLines = False
+    for c in range(1, columnas + 1):
+        ws.cell(1, c).fill = relleno(AZUL)
+        ws.cell(2, c).fill = relleno(AZUL)
+    ws["A1"], ws["A2"] = texto, subtitulo
+    ws["A1"].font = fuente(size=18, bold=True, color="FFFFFF")
+    ws["A2"].font = fuente(size=10, color="FFFFFF")
+    ws.row_dimensions[1].height = 30
+
+
+def encabezado(ws, fila, nombres, col=1):
+    for i, n in enumerate(nombres):
+        c = ws.cell(fila, col + i, n)
+        c.font, c.fill, c.border = fuente(bold=True, color="FFFFFF"), relleno(AZUL), BORDE
+        c.alignment = Alignment(horizontal="center", vertical="center", wrap_text=True)
+
+
+def celda(ws, fila, col, valor, formato=None):
+    c = ws.cell(fila, col, valor)
+    c.font, c.border = fuente(size=10), BORDE
+    if formato:
+        c.number_format = formato
+    if fila % 2 == 0:
+        c.fill = relleno(GRIS)
+    return c
+
+
+def anchos(ws, valores):
+    for letra, ancho in valores.items():
+        ws.column_dimensions[letra].width = ancho
+
+
+def semaforo(ws, rango):
+    bajo = META_EXITO - 0.10
+    for operador, formula, color in (("greaterThanOrEqual", [str(META_EXITO)], "C8E6C9"),
+                                     ("lessThan", [str(bajo)], "FFCDD2"),
+                                     ("between", [str(bajo), str(META_EXITO)], "FFF2B3")):
+        ws.conditional_formatting.add(rango, CellIsRule(operator=operador, formula=formula,
+                                                        stopIfTrue=True, fill=PatternFill(bgColor=color)))
+
+
+def ajustar_grafica(g, nombre, ancho=16, alto=7.5):
+    g.title, g.width, g.height, g.roundedCorners = nombre, ancho, alto, False
+    g.title.overlay = False
+    if g.legend:
+        g.legend.position, g.legend.overlay = "b", False
+    if not isinstance(g, DoughnutChart):
+        g.x_axis.delete = g.y_axis.delete = False
+
+
+def colorear(serie, color):
+    serie.graphicalProperties.solidFill = color
+    serie.graphicalProperties.line.solidFill = color
+
+
+def barras_apiladas(ws, nombre, fila_enc, ultima, col_ok, ancho=16):
+    g = BarChart()
+    g.grouping, g.overlap = "stacked", 100
+    g.add_data(Reference(ws, min_col=col_ok, max_col=col_ok + 1, min_row=fila_enc, max_row=ultima), titles_from_data=True)
+    g.set_categories(Reference(ws, min_col=1, min_row=fila_enc + 1, max_row=ultima))
+    colorear(g.series[0], VERDE)
+    colorear(g.series[1], ROJO)
+    ajustar_grafica(g, nombre, ancho)
+    return g
+
+
+# ---------- hojas ----------
+def hoja_datos(wb, datos):
+    ws = wb.create_sheet("Datos")
+    nombres = ["Fecha", "Mes", "Hora", "Conversation ID", "Robot", "Tipo", "Estatus", "Minutos respuesta",
+               "Cheques", "Monto", "Categoria de fallo", "Detalle", "Solicitud final (1=si)",
+               "Minutos (final)", "Minutos manuales"]
+    encabezado(ws, 1, nombres)
+    for i, d in enumerate(datos, start=2):
+        valores = [d["fecha"], d["mes"], d["hora"], d["conv"].lstrip("="),
+                   d["robot"], d["tipo"], d["estatus"], d["minutos"], d["cheques"], d["monto"],
+                   d["categoria"], d["detalle"], d["unica"],
+                   d["minutos"] if d["unica"] else None,
+                   f"=IFERROR(VLOOKUP(F{i},Supuestos!$A:$B,2,FALSE),0)"]
+        for col, v in enumerate(valores, start=1):
+            c = ws.cell(i, col, v)
+            c.font = fuente(size=10)
+        ws.cell(i, 8).number_format = ws.cell(i, 14).number_format = "0.0"
+        ws.cell(i, 10).number_format = "$#,##0.00"
+    ws.freeze_panes = "A2"
+    ws.auto_filter.ref = ws.dimensions
+    anchos(ws, dict(zip("ABCDEFGHIJKLMNO", [12, 10, 7, 32, 14, 20, 12, 12, 10, 14, 22, 60, 12, 10, 10])))
+    n = len(datos) + 1
+    return {k: f"Datos!${c}$2:${c}${n}" for k, c in
+            {"fecha": "A", "mes": "B", "hora": "C", "robot": "E", "tipo": "F", "estatus": "G", "min": "H",
+             "cheques": "I", "monto": "J", "cat": "K", "detalle": "L", "unica": "M", "minf": "N", "manual": "O"}.items()}
+
+
+def hoja_grupo(wb, nombre, etiqueta, valores, rango, R, extra=True):
+    """Tabla de total / exitosas / fallidas / % exito por cualquier dimension."""
+    ws = wb.create_sheet(nombre)
+    titulo(ws, nombre, "Solicitudes finales (sin contar reintentos)", 8)
+    cols = [etiqueta, "Total", "Exitosas", "Fallidas", "% exito"]
+    if extra:
+        cols += ["Min. promedio", "Horas ahorradas (est.)"]
+    encabezado(ws, 4, cols)
+    for f, v in enumerate(valores, start=5):
+        base = f'{rango},$A{f},{R["unica"]},1'
+        celda(ws, f, 1, v)
+        celda(ws, f, 2, f"=COUNTIFS({base})", "#,##0")
+        celda(ws, f, 3, f'=COUNTIFS({base},{R["estatus"]},"EXITOSO")', "#,##0")
+        celda(ws, f, 4, f'=COUNTIFS({base},{R["estatus"]},"FALLADO")', "#,##0")
+        celda(ws, f, 5, f"=IFERROR(C{f}/B{f},0)", "0.0%")
+        if extra:
+            celda(ws, f, 6, f'=IFERROR(AVERAGEIFS({R["minf"]},{base}),0)', "0.0")
+            celda(ws, f, 7, f'=SUMIFS({R["manual"]},{base},{R["estatus"]},"EXITOSO")/60', "#,##0.0")
+    ultima = 4 + len(valores)
+    semaforo(ws, f"E5:E{ultima}")
+    ws.conditional_formatting.add(f"B5:B{ultima}", DataBarRule(start_type="num", start_value=0, end_type="max", color="8EAADB"))
+    anchos(ws, {"A": 24, "B": 11, "C": 11, "D": 11, "E": 11, "F": 14, "G": 18})
+    return ws, ultima
+
+
+def hoja_causas(wb, datos, R):
+    ws = wb.create_sheet("Causas de fallo")
+    titulo(ws, "Causas de fallo (Pareto)", "Clasificacion automatica por palabras clave en DETALLES", 8)
+    fallos = [d for d in datos if d["unica"] and d["estatus"] == "FALLADO"]
+    if not fallos:
+        ws["A4"] = "No hubo solicitudes fallidas en el periodo."
+        return
+    cats = [c for c, _ in Counter(d["categoria"] for d in fallos).most_common()]
+    ultima = 4 + len(cats)
+    encabezado(ws, 4, ["Categoria", "Fallos", "% del total", "% acumulado"])
+    for f, c in enumerate(cats, start=5):
+        celda(ws, f, 1, c)
+        celda(ws, f, 2, f'=COUNTIFS({R["cat"]},A{f},{R["unica"]},1,{R["estatus"]},"FALLADO")', "#,##0")
+        celda(ws, f, 3, f"=IFERROR(B{f}/SUM($B$5:$B${ultima}),0)", "0.0%")
+        celda(ws, f, 4, f"=SUM($C$5:C{f})", "0.0%")
+
+    barras = BarChart()
+    barras.add_data(Reference(ws, min_col=2, min_row=4, max_row=ultima), titles_from_data=True)
+    barras.set_categories(Reference(ws, min_col=1, min_row=5, max_row=ultima))
+    colorear(barras.series[0], ROJO)
+    linea = LineChart()
+    linea.add_data(Reference(ws, min_col=4, min_row=4, max_row=ultima), titles_from_data=True)
+    linea.y_axis.axId, linea.y_axis.crosses, linea.y_axis.delete = 200, "max", False
+    linea.y_axis.scaling.min, linea.y_axis.scaling.max, linea.y_axis.number_format = 0, 1, "0%"
+    linea.y_axis.majorGridlines = None
+    ajustar_grafica(barras, "Pareto de causas", 18, 8)
+    barras += linea
+    ws.add_chart(barras, "F4")
+
+    inicio = max(ultima + 3, 22)
+    ws.cell(inicio - 1, 1, "Mensajes de error mas frecuentes").font = fuente(size=13, bold=True, color=AZUL)
+    encabezado(ws, inicio, ["Mensaje", "Fallos"])
+    for f, (msg, n) in enumerate(Counter(d["detalle"] or "(sin detalle)" for d in fallos).most_common(10), start=inicio + 1):
+        celda(ws, f, 1, msg).alignment = Alignment(wrap_text=True, vertical="top")
+        celda(ws, f, 2, n, "#,##0")
+    anchos(ws, {"A": 55, "B": 11, "C": 13, "D": 14})
+
+
+def hoja_supuestos(wb, tipos):
+    ws = wb.create_sheet("Supuestos")
+    encabezado(ws, 1, ["Tipo de solicitud", "Minutos manuales (editable)"])
+    for f, t in enumerate(tipos, start=2):
+        celda(ws, f, 1, t)
+        c = celda(ws, f, 2, MINUTOS_MANUALES.get(t, MINUTOS_MANUALES_DEFAULT))
+        c.fill, c.font = relleno("FFFF00"), fuente(color="0000FF")
+    f = len(tipos) + 3
+    notas = [f"Minutos manuales: supuesto ({MINUTOS_MANUALES_DEFAULT} min por defecto); reemplazar con tiempos reales.",
+             f"Meta de tasa de exito: {META_EXITO:.0%}.",
+             "Tiempo de respuesta = FECHA_Y_HORA - START_TIME (incluye espera en cola).",
+             "Reintento = misma conversacion, tipo, cheques, cliente y cuenta; cuenta el ultimo.",
+             "Se omiten cliente, cuenta y beneficiario; los numeros de 6+ digitos en DETALLES se ocultan."]
+    for i, n in enumerate(notas):
+        ws.cell(f + i, 1, n).font = fuente(size=9, italic=True)
+    anchos(ws, {"A": 30, "B": 30})
+
+
+def tarjeta(ws, fila, col, nombre, formula, formato, color=AZUL):
+    ws.merge_cells(start_row=fila, start_column=col, end_row=fila, end_column=col + 1)
+    ws.merge_cells(start_row=fila + 1, start_column=col, end_row=fila + 1, end_column=col + 1)
+    a, b = ws.cell(fila, col, nombre), ws.cell(fila + 1, col, formula)
+    a.font, a.fill = fuente(size=9, bold=True, color="FFFFFF"), relleno(color)
+    b.font, b.fill, b.number_format = fuente(size=20, bold=True, color=color), relleno(AZUL_CLARO), formato
+    a.alignment = b.alignment = Alignment(horizontal="center", vertical="center")
+    ws.row_dimensions[fila + 1].height = 34
+
+
+def conclusiones(datos):
+    finales = [d for d in datos if d["unica"]]
+    total = len(finales)
+    ok = sum(d["estatus"] == "EXITOSO" for d in finales)
+    fallos = [d for d in finales if d["estatus"] == "FALLADO"]
+    tasa = ok / total
+    lista = [(f"La tasa de exito fue {int(tasa * 1000 + 0.5) / 1000:.1%}, {'cumple' if tasa >= META_EXITO else 'por debajo de'} la meta de {META_EXITO:.0%}.",
+              "Mantener el monitoreo." if tasa >= META_EXITO else "Atender las principales causas de fallo.")]
+    if fallos:
+        cat, n = Counter(d["categoria"] for d in fallos).most_common(1)[0]
+        acciones = {"Regla de negocio": "Revisar la regla con Operaciones.",
+                    "Datos incorrectos": "Validar los datos al capturar la solicitud.",
+                    "Error del aplicativo": "Escalar al equipo responsable del aplicativo.",
+                    "Error del robot": "Revisar excepciones y selectores del proceso.",
+                    "Sin clasificar": "Revisar los mensajes y ampliar las categorias."}
+        lista.append((f"Principal causa de fallo: {cat} ({n} de {len(fallos)}).", acciones[cat]))
+        tipo, n = Counter(d["tipo"] for d in fallos).most_common(1)[0]
+        lista.append((f"El tipo con mas fallos es {tipo} ({n}).", "Analizar sus casos en la hoja Datos."))
+    horas = Counter(d["hora"] for d in finales if d["hora"] is not None)
+    if horas:
+        h, n = horas.most_common(1)[0]
+        lista.append((f"La hora de mayor demanda es {h:02d}:00 ({n} solicitudes).", "Confirmar capacidad de robots en ese horario."))
+    reintentos = len(datos) - total
+    if reintentos:
+        lista.append((f"Hubo {reintentos} reintento(s).", "Revisar por que se reenvian las solicitudes."))
+    return lista
+
+
+def hoja_resumen(ws, datos, R, periodo, ambiente, ws_tipo, fin_tipo, ws_dia, fin_dia):
+    titulo(ws, "Reporte ejecutivo | RPA de Chequeras",
+           f"Ambiente: {ambiente}   |   Periodo: {periodo}   |   Generado: {datetime.now():%d/%m/%Y %H:%M}", 16)
+    anchos(ws, {chr(c): 12 for c in range(ord("A"), ord("Q"))})
+    u, e = R["unica"], R["estatus"]
+    ok = f'COUNTIFS({u},1,{e},"EXITOSO")'
+    fila1 = [("SOLICITUDES", f"=SUM({u})", "#,##0", AZUL),
+             ("EXITOSAS", f"={ok}", "#,##0", VERDE),
+             ("FALLIDAS", f'=COUNTIFS({u},1,{e},"FALLADO")', "#,##0", ROJO),
+             ("TASA DE EXITO", f"=IFERROR({ok}/SUM({u}),0)", "0.0%", AZUL),
+             ("INTENTOS TOTALES", f"=COUNTA({e})", "#,##0", AZUL)]
+    fila2 = [("MIN. PROMEDIO", f"=IFERROR(AVERAGE({R['minf']}),0)", "0.0", AZUL),
+             ("MIN. PERCENTIL 90", f"=IFERROR(PERCENTILE({R['minf']},0.9),0)", "0.0", AZUL),
+             ("HORAS AHORRADAS (EST.)", f'=SUMIFS({R["manual"]},{u},1,{e},"EXITOSO")/60', "#,##0.0", VERDE),
+             ("CHEQUES PROCESADOS", f"=SUMIFS({R['cheques']},{u},1)", "#,##0", AZUL),
+             ("MONTO EXITOSO", f"=SUMIFS({R['monto']},{u},1)", "$#,##0", AZUL)]
+    for fila, grupo in ((4, fila1), (7, fila2)):
+        for i, (n, f, fmt, color) in enumerate(grupo):
+            tarjeta(ws, fila, 1 + i * 3, n, f, fmt, color)
+    semaforo(ws, "J5")
+
+    ws["A10"] = "Conclusiones y acciones"
+    ws["A10"].font = fuente(size=13, bold=True, color=AZUL)
+    bloques = [(1, 7, "Hallazgo"), (8, 12, "Accion propuesta"), (13, 14, "Responsable"), (15, 16, "Fecha compromiso")]
+    for f, textos in enumerate([None] + conclusiones(datos), start=11):
+        for ini, fin, nombre in bloques:
+            ws.merge_cells(start_row=f, start_column=ini, end_row=f, end_column=fin)
+            if textos is None:
+                encabezado(ws, f, [nombre], ini)
+            else:
+                v = textos[0] if ini == 1 else textos[1] if ini == 8 else None
+                c = celda(ws, f, ini, v)
+                c.alignment = Alignment(wrap_text=True, vertical="center")
+        if textos:
+            ws.row_dimensions[f].height = 28
+    g_fila = f + 2
+
+    # tabla auxiliar para la dona
+    for i, (n, ref) in enumerate((("Exitosas", "=D5"), ("Fallidas", "=G5"))):
+        ws.cell(5 + i, 19, n).font = fuente(color="808080")
+        ws.cell(5 + i, 20, ref).font = fuente(color="808080")
+    dona = DoughnutChart()
+    dona.add_data(Reference(ws, min_col=20, min_row=5, max_row=6))
+    dona.set_categories(Reference(ws, min_col=19, min_row=5, max_row=6))
+    for i, color in enumerate((VERDE, ROJO)):
+        p = DataPoint(idx=i)
+        p.graphicalProperties.solidFill = color
+        dona.series[0].dPt.append(p)
+    dona.dataLabels = DataLabelList()
+    dona.dataLabels.showPercent = True
+    for atributo in ("showVal", "showCatName", "showSerName", "showLegendKey"):
+        setattr(dona.dataLabels, atributo, False)
+    ajustar_grafica(dona, "Resultado", 9, 7.5)
+    ws.add_chart(dona, f"A{g_fila}")
+    ws.add_chart(barras_apiladas(ws_tipo, "Por tipo de solicitud", 4, fin_tipo, 3, 21), f"F{g_fila}")
+    ws.add_chart(barras_apiladas(ws_dia, "Tendencia diaria", 4, fin_dia, 3, 31), f"A{g_fila + 16}")
+
+    ws.page_setup.orientation, ws.page_setup.fitToWidth, ws.page_setup.fitToHeight = "landscape", 1, 0
+    ws.sheet_properties.pageSetUpPr.fitToPage = True
+    ws.print_area = f"A1:P{g_fila + 32}"
+
+
+def main():
+    if not ENTRADA.exists():
+        sys.exit(f"No existe {ENTRADA}. Ejecuta primero 1_copiar_logs.py")
+    with open(ENTRADA, newline="", encoding="utf-8-sig") as f:
+        filas = list(csv.DictReader(f))
+    if not filas:
+        sys.exit("El CSV general no tiene registros.")
+
+    datos = preparar(filas)
+    meses = sorted({d["mes"] for d in datos})
+    periodo = meses[0] if len(meses) == 1 else f"{meses[0]} a {meses[-1]}"
+    ambiente = filas[0].get("AMBIENTE") or "PROD"
+    tipos = [t for t, _ in Counter(d["tipo"] for d in datos).most_common()]
+
+    wb = Workbook()
+    resumen = wb.active
+    resumen.title = "Resumen"
+    R = hoja_datos(wb, datos)
+    ws_tipo, fin_tipo = hoja_grupo(wb, "Por tipo", "Tipo de solicitud", tipos, R["tipo"], R)
+    ws_tipo.add_chart(barras_apiladas(ws_tipo, "Volumen por tipo", 4, fin_tipo, 3, 22), f"A{fin_tipo + 3}")
+    ws_dia, fin_dia = hoja_grupo(wb, "Tendencia", "Fecha", sorted({d["fecha"] for d in datos}), R["fecha"], R)
+    ws_dia.add_chart(barras_apiladas(ws_dia, "Tendencia diaria", 4, fin_dia, 3, 24), "I4")
+    if len(meses) > 1:
+        ws_mes, fin_mes = hoja_grupo(wb, "Por mes", "Mes", meses, R["mes"], R)
+        ws_mes.add_chart(barras_apiladas(ws_mes, "Comparativo mensual", 4, fin_mes, 3), "I4")
+    hoja_causas(wb, datos, R)
+    horas = sorted({d["hora"] for d in datos if d["hora"] is not None})
+    if horas:
+        ws_h, fin_h = hoja_grupo(wb, "Por hora", "Hora de llegada", horas, R["hora"], R, extra=False)
+        for f in range(5, fin_h + 1):
+            ws_h.cell(f, 1).number_format = '00":00"'
+        ws_h.add_chart(barras_apiladas(ws_h, "Demanda por hora", 4, fin_h, 3, 20), "G4")
+    ws_r, fin_r = hoja_grupo(wb, "Robots", "Robot", sorted({d["robot"] for d in datos}), R["robot"], R)
+    ws_r.add_chart(barras_apiladas(ws_r, "Carga por robot", 4, fin_r, 3, 20), f"A{fin_r + 3}")
+    hoja_supuestos(wb, tipos)
+    hoja_resumen(resumen, datos, R, periodo, ambiente, ws_tipo, fin_tipo, ws_dia, fin_dia)
+    wb.move_sheet("Datos", offset=len(wb.sheetnames))
+
+    SALIDA.mkdir(exist_ok=True)
+    nombre = SALIDA / f"Reporte_Chequeras_{ambiente}_{periodo.replace(' ', '_')}.xlsx"
+    try:
+        wb.save(nombre)
+    except PermissionError:
+        sys.exit(f"Cierra el archivo en Excel y vuelve a ejecutar: {nombre}")
+    print(f"Reporte generado: {nombre}")
+
+
+if __name__ == "__main__":
+    main()
