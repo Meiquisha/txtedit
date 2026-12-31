@@ -2,14 +2,17 @@
 Script 2: genera el reporte ejecutivo en Excel a partir de ReportesCopiados/reporte_general.csv
 
 Requiere: pip install openpyxl
-Uso:      python 2_generar_reporte.py
+Uso:      python 2_generar_reporte.py                                        (todo el CSV)
+          python 2_generar_reporte.py --desde 01/12/2026 --hasta 15/12/2026    (rango)
+          python 2_generar_reporte.py --desde 15/12/2026 --hasta 15/12/2026    (un dia)
 """
+import argparse
 import csv
 import re
 import sys
 import unicodedata
 from collections import Counter
-from datetime import datetime
+from datetime import date, datetime
 from pathlib import Path
 
 from openpyxl import Workbook
@@ -20,6 +23,8 @@ from openpyxl.formatting.rule import CellIsRule, DataBarRule
 from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
 
 # ===================== CONFIGURACION =====================
+FECHA_DESDE = ""                 # dd/mm/aaaa; vacio = sin limite
+FECHA_HASTA = ""                 # dd/mm/aaaa; vacio = sin limite
 META_EXITO = 0.95                # meta de tasa de exito
 MINUTOS_MANUALES_DEFAULT = 5     # SUPUESTO: ajustar con tiempos reales
 MINUTOS_MANUALES = {             # minutos que tarda una persona, por tipo
@@ -39,7 +44,7 @@ BASE = Path(__file__).resolve().parent
 ENTRADA = BASE / "ReportesCopiados" / "reporte_general.csv"
 SALIDA = BASE / "ReportesGenerados"
 
-AZUL, AZUL_CLARO, VERDE, ROJO, AMBAR, GRIS = "1F3864", "D9E2F3", "2E7D32", "C62828", "F9A825", "F2F2F2"
+AZUL, AZUL_CLARO, VERDE, ROJO, AMBAR, GRIS = "DB0011", "FADBD8", "2E7D32", "EF6C00", "F9A825", "F2F2F2"
 BORDE = Border(*(Side(style="thin", color="BFBFBF"),) * 4)
 
 
@@ -127,6 +132,58 @@ def preparar(filas):
     for i, d in enumerate(datos):
         d["unica"] = 1 if i in finales else 0
     return datos
+
+
+def leer_filtrado():
+    """Lee el CSV general y aplica el rango de fechas. Regresa (filas, etiqueta del rango)."""
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--desde", default=FECHA_DESDE)
+    parser.add_argument("--hasta", default=FECHA_HASTA)
+    args = parser.parse_args()
+
+    limites = []
+    for texto in (args.desde, args.hasta):
+        valor = fecha(texto) if texto else None
+        if texto and not valor:
+            sys.exit(f"Fecha no valida: {texto}. Usa dd/mm/aaaa.")
+        limites.append(valor.date() if valor else None)
+    desde, hasta = limites
+    if desde and hasta and desde > hasta:
+        sys.exit("La fecha --desde no puede ser mayor que --hasta.")
+
+    if not ENTRADA.exists():
+        sys.exit(f"No existe {ENTRADA}. Ejecuta primero 1_copiar_logs.py")
+    with open(ENTRADA, newline="", encoding="utf-8-sig") as f:
+        filas = list(csv.DictReader(f))
+    if not filas:
+        sys.exit("El CSV general no tiene registros.")
+    if not (desde or hasta):
+        return filas, ""
+
+    # Aviso si el CSV general no trae alguno de los meses del rango
+    cargados = {r.get("PERIODO") for r in filas if r.get("PERIODO")}
+    hoy = date.today()
+    inicio = desde or hasta
+    fin = min(hasta or hoy, hoy)
+    faltan = []
+    for i in range(inicio.year * 12 + inicio.month - 1, fin.year * 12 + fin.month):
+        mes = f"{i // 12}-{i % 12 + 1:02d}"
+        if cargados and mes not in cargados:
+            faltan.append(mes)
+    if faltan:
+        meses = hoy.year * 12 + hoy.month - (inicio.year * 12 + inicio.month) + 1
+        print(f"AVISO: el CSV general no incluye {', '.join(faltan)}. "
+              f"Ejecuta: python 1_copiar_logs.py --meses {meses} --acumulado")
+
+    def dentro(r):
+        dia = fecha(r.get("FECHA")) or fecha(r.get("START_TIME")) or fecha(r.get("FECHA_Y_HORA"))
+        return bool(dia) and (not desde or dia.date() >= desde) and (not hasta or dia.date() <= hasta)
+
+    filas = [r for r in filas if dentro(r)]
+    if not filas:
+        sys.exit("No hay registros en ese rango de fechas.")
+    etiqueta = f"{desde or 'inicio'} a {hasta or 'hoy'}"
+    return filas, etiqueta
 
 
 # ---------- utilidades de Excel ----------
@@ -244,7 +301,7 @@ def hoja_grupo(wb, nombre, etiqueta, valores, rango, R, extra=True):
             celda(ws, f, 7, f'=SUMIFS({R["manual"]},{base},{R["estatus"]},"EXITOSO")/60', "#,##0.0")
     ultima = 4 + len(valores)
     semaforo(ws, f"E5:E{ultima}")
-    ws.conditional_formatting.add(f"B5:B{ultima}", DataBarRule(start_type="num", start_value=0, end_type="max", color="8EAADB"))
+    ws.conditional_formatting.add(f"B5:B{ultima}", DataBarRule(start_type="num", start_value=0, end_type="max", color="E6A19A"))
     anchos(ws, {"A": 24, "B": 11, "C": 11, "D": 11, "E": 11, "F": 14, "G": 18})
     return ws, ultima
 
@@ -406,16 +463,11 @@ def hoja_resumen(ws, datos, R, periodo, ambiente, ws_tipo, fin_tipo, ws_dia, fin
 
 
 def main():
-    if not ENTRADA.exists():
-        sys.exit(f"No existe {ENTRADA}. Ejecuta primero 1_copiar_logs.py")
-    with open(ENTRADA, newline="", encoding="utf-8-sig") as f:
-        filas = list(csv.DictReader(f))
-    if not filas:
-        sys.exit("El CSV general no tiene registros.")
+    filas, rango = leer_filtrado()
 
     datos = preparar(filas)
     meses = sorted({d["mes"] for d in datos})
-    periodo = meses[0] if len(meses) == 1 else f"{meses[0]} a {meses[-1]}"
+    periodo = rango or (meses[0] if len(meses) == 1 else f"{meses[0]} a {meses[-1]}")
     ambiente = filas[0].get("AMBIENTE") or "PROD"
     tipos = [t for t, _ in Counter(d["tipo"] for d in datos).most_common()]
 
