@@ -3,8 +3,8 @@ Script 3: reporte resumido de una pagina para heads.
 
 Debe estar en la misma carpeta que 2_generar_reporte.py
 Uso:  python 3_reporte_heads.py
+      python 3_reporte_heads.py --desde 01/12/2026 --hasta 15/12/2026
 """
-import csv
 import importlib
 import sys
 from collections import Counter
@@ -64,16 +64,11 @@ def tabla_conteo(ws, fila, titulo, etiqueta, valores, rango, formato_etiqueta=No
 
 
 def main():
-    if not r.ENTRADA.exists():
-        sys.exit(f"No existe {r.ENTRADA}. Ejecuta primero 1_copiar_logs.py")
-    with open(r.ENTRADA, newline="", encoding="utf-8-sig") as f:
-        filas = list(csv.DictReader(f))
-    if not filas:
-        sys.exit("El CSV general no tiene registros.")
+    filas, rango = r.leer_filtrado()
 
     finales = [d for d in r.preparar(filas) if d["unica"]]
     meses = sorted({d["mes"] for d in finales})
-    periodo = meses[0] if len(meses) == 1 else f"{meses[0]} a {meses[-1]}"
+    periodo = rango or (meses[0] if len(meses) == 1 else f"{meses[0]} a {meses[-1]}")
     ambiente = filas[0].get("AMBIENTE") or "PROD"
     tipos = [t for t, _ in Counter(d["tipo"] for d in finales).most_common()]
     horas = sorted({d["hora"] for d in finales if d["hora"] is not None})
