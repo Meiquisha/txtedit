@@ -1,0 +1,80 @@
+"""
+Corrige a formato de 24 horas las fechas de un log CSV generado con "hh" en vez de "HH".
+El archivo original NO se modifica: se crea una copia corregida.
+"""
+import csv
+import os
+from datetime import datetime, timedelta
+
+# ===================== VARIABLES DE INICIO =====================
+RUTA_ENTRADA = r"C:\ruta\a\tu\archivo.csv"
+RUTA_SALIDA = ""            # Vacío = mismo nombre + "_corregido.csv"
+COLUMNAS_FECHA = [0, 3]     # Posición de las fechas (la primera columna es 0)
+CODIFICACION = "utf-8-sig"  # Si marca error con acentos, usa "latin-1"
+TOLERANCIA = timedelta(minutes=60)  # Desorden normal permitido entre filas
+# ===============================================================
+
+FORMATO = "%d/%m/%Y %H:%M:%S"
+
+
+def corregir(fecha, ultima):
+    """Devuelve la fecha en 24 h. 'ultima' es la hora más avanzada vista ese día."""
+    h = fecha.hour
+    if 1 <= h <= 5:                 # El RPA no trabaja de madrugada: es PM
+        return fecha.replace(hour=h + 12)
+    if 6 <= h <= 10 and ultima and fecha < ultima - TOLERANCIA:
+        return fecha.replace(hour=h + 12)  # El día ya iba más tarde: es PM
+    return fecha                    # AM, mediodía o ya está en 24 h
+
+
+def main():
+    base, ext = os.path.splitext(RUTA_ENTRADA)
+    salida = RUTA_SALIDA or f"{base}_corregido{ext or '.csv'}"
+    if os.path.abspath(salida) == os.path.abspath(RUTA_ENTRADA):
+        raise SystemExit("La salida no puede ser el mismo archivo que la entrada.")
+
+    with open(RUTA_ENTRADA, newline="", encoding=CODIFICACION) as f:
+        primera = f.readline()
+        f.seek(0)
+        separador = ";" if primera.count(";") > primera.count(",") else ","
+        filas = list(csv.reader(f, delimiter=separador))
+
+    ultimas = {}                    # (columna, día) -> hora más avanzada
+    filas_mod = fechas_mod = 0
+    sin_leer = []
+
+    for num, fila in enumerate(filas, start=1):
+        cambio = False
+        for col in COLUMNAS_FECHA:
+            texto = fila[col].strip() if col < len(fila) else ""
+            try:
+                fecha = datetime.strptime(texto, FORMATO)
+            except ValueError:
+                if num > 1 and fila:  # La fila 1 es el encabezado
+                    sin_leer.append((num, col, texto))
+                continue
+
+            clave = (col, fecha.date())
+            nueva = corregir(fecha, ultimas.get(clave))
+            ultimas[clave] = max(nueva, ultimas.get(clave, nueva))
+
+            if nueva != fecha:
+                fila[col] = nueva.strftime(FORMATO)
+                fechas_mod += 1
+                cambio = True
+        filas_mod += cambio
+
+    with open(salida, "w", newline="", encoding=CODIFICACION) as f:
+        csv.writer(f, delimiter=separador).writerows(filas)
+
+    print(f"Archivo corregido: {salida}")
+    print(f"Registros (filas) modificados: {filas_mod}")
+    print(f"Fechas/horas modificadas: {fechas_mod}")
+    if sin_leer:
+        print(f"\nRevisa estos valores, no se pudieron leer ({len(sin_leer)}):")
+        for num, col, texto in sin_leer:
+            print(f"  Fila {num}, columna {col}: '{texto}'")
+
+
+if __name__ == "__main__":
+    main()
