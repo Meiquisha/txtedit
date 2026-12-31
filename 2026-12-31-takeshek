@@ -1,0 +1,141 @@
+"""
+Script 1: copia los CSV del file server y genera un CSV general.
+
+Uso:
+    python 1_copiar_logs.py                      (usa la configuracion de abajo)
+    python 1_copiar_logs.py --meses 2            (noviembre si hoy es diciembre)
+    python 1_copiar_logs.py --ambiente QA
+"""
+import argparse
+import csv
+import shutil
+import sys
+from datetime import date
+from pathlib import Path
+
+# ===================== CONFIGURACION =====================
+AMBIENTE = "PROD"
+MESES_ATRAS = 3          # 1 = mes actual, 2 = mes anterior, etc.
+ACUMULADO = False        # True: con MESES_ATRAS = 3 trae los ultimos 3 meses juntos
+
+RUTA_BASE = r"C:\Users\erick\Downloads\RPA\CheckbookManagement"
+SUBRUTA_LOG = ("Chequeras", "log")
+# =========================================================
+
+CARPETA_SALIDA = Path(__file__).resolve().parent / "ReportesCopiados"
+CARPETA_TEMP = CARPETA_SALIDA / "temporales"
+CSV_GENERAL = CARPETA_SALIDA / "reporte_general.csv"
+
+COLUMNAS = [
+    "FECHA", "CONVERSATION_ID", "USER_SFE", "START_TIME", "ROBOT_ID", "CIS", "DDA",
+    "TIPO_DE_SOLICITUD", "CHEQUE_INICIAL", "CHEQUE_FINAL", "NOMBRE_BENEFICIARIO",
+    "MONTO_BENEFICIARIO", "TIPO_MODIFICACION", "CLASE_MODIFICACION", "ESTATUS",
+    "FOLIO_SFE", "FECHA_Y_HORA", "FOLIO_ROBOT", "DETALLES",
+]
+EXTRAS = ["AMBIENTE", "PERIODO", "ARCHIVO_ORIGEN"]
+
+
+def calcular_periodos(meses_atras, acumulado, hoy=None):
+    """Regresa la lista de (anio, mes) a consultar."""
+    hoy = hoy or date.today()
+    indice_actual = hoy.year * 12 + hoy.month - 1
+    desplazamientos = range(meses_atras - 1, -1, -1) if acumulado else [meses_atras - 1]
+    return [((indice_actual - d) // 12, (indice_actual - d) % 12 + 1) for d in desplazamientos]
+
+
+def carpeta_del_mes(ambiente, anio, mes):
+    base = Path(RUTA_BASE, ambiente, *SUBRUTA_LOG, str(anio))
+    con_cero = base / f"{mes:02d}"
+    return con_cero if con_cero.is_dir() else (base / str(mes) if (base / str(mes)).is_dir() else con_cero)
+
+
+def limpiar_anteriores():
+    """Borra SOLO los CSV locales de ejecuciones anteriores."""
+    CARPETA_TEMP.mkdir(parents=True, exist_ok=True)
+    for archivo in list(CARPETA_SALIDA.glob("*.csv")) + list(CARPETA_TEMP.glob("*.csv")):
+        archivo.unlink()
+
+
+def leer_csv(ruta):
+    for codificacion in ("utf-8-sig", "cp1252"):
+        try:
+            with open(ruta, newline="", encoding=codificacion) as f:
+                return list(csv.reader(f))
+        except UnicodeDecodeError:
+            continue
+    raise ValueError(f"No se pudo leer la codificacion de {ruta}")
+
+
+def normalizar_filas(filas):
+    """Convierte las filas en diccionarios. Tolera comas sin comillas en DETALLES."""
+    if not filas:
+        return []
+    primera = [c.strip().upper() for c in filas[0]]
+    if "CONVERSATION_ID" in primera:
+        encabezado, datos = primera, filas[1:]
+    else:
+        encabezado, datos = COLUMNAS, filas
+
+    registros = []
+    for fila in datos:
+        if not any(c.strip() for c in fila):
+            continue
+        if [c.strip().upper() for c in fila] == encabezado:   # encabezado repetido
+            continue
+        n = len(encabezado)
+        if len(fila) > n:
+            fila = fila[:n - 1] + [",".join(fila[n - 1:])]
+        fila = fila + [""] * (n - len(fila))
+        registros.append({k: v.strip() for k, v in zip(encabezado, fila)})
+    return registros
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--ambiente", default=AMBIENTE)
+    parser.add_argument("--meses", type=int, default=MESES_ATRAS)
+    parser.add_argument("--acumulado", action="store_true", default=ACUMULADO)
+    args = parser.parse_args()
+    if args.meses < 1:
+        sys.exit("ERROR: --meses debe ser 1 o mayor.")
+
+    # 1. Buscar archivos ANTES de borrar, para no perder datos si falla la red
+    encontrados = []
+    for anio, mes in calcular_periodos(args.meses, args.acumulado):
+        origen = carpeta_del_mes(args.ambiente, anio, mes)
+        try:
+            archivos = sorted(origen.glob("*.csv")) if origen.is_dir() else []
+        except OSError as error:
+            sys.exit(f"ERROR al acceder a {origen}: {error}")
+        print(f"{origen} -> {len(archivos)} archivo(s)")
+        encontrados += [(anio, mes, a) for a in archivos]
+
+    if not encontrados:
+        sys.exit("No se encontraron CSV. Revisa la ruta, la VPN y tus permisos. No se borro nada.")
+
+    # 2. Limpiar y copiar
+    limpiar_anteriores()
+    registros, vistos = [], set()
+    for anio, mes, archivo in encontrados:
+        local = CARPETA_TEMP / f"{anio}{mes:02d}_{archivo.name}"
+        shutil.copy2(archivo, local)
+        for r in normalizar_filas(leer_csv(local)):
+            firma = tuple(r.get(c, "") for c in COLUMNAS)
+            if firma in vistos:      # fila identica repetida entre archivos
+                continue
+            vistos.add(firma)
+            r.update(AMBIENTE=args.ambiente, PERIODO=f"{anio}-{mes:02d}", ARCHIVO_ORIGEN=archivo.name)
+            registros.append(r)
+
+    # 3. Escribir el CSV general
+    with open(CSV_GENERAL, "w", newline="", encoding="utf-8-sig") as f:
+        escritor = csv.DictWriter(f, fieldnames=COLUMNAS + EXTRAS, extrasaction="ignore", restval="")
+        escritor.writeheader()
+        escritor.writerows(registros)
+
+    shutil.rmtree(CARPETA_TEMP, ignore_errors=True)
+    print(f"Listo: {len(registros)} registros en {CSV_GENERAL}")
+
+
+if __name__ == "__main__":
+    main()
